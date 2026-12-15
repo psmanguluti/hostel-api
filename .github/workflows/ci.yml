@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Cancel older runs of the same branch/PR when new commits arrive
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Typecheck, test, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test -- --ci
+
+      - name: Build
+        run: npm run build
+
+      # Catches the "circular dependency ... property key" crash at startup (see script header)
+      - name: Check Swagger schemas
+        run: node scripts/check-swagger-schemas.js
+
+  docker-smoke:
+    name: Docker stack smoke test
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Joi's default email check rejects ".local", so use a real-looking address in CI
+      ADMIN_EMAIL: admin@example.com
+      BACKUP_PASSPHRASE: ci-only-passphrase
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create .env from the example
+        run: |
+          cp .env.example .env
+          sed -i 's/^ADMIN_EMAIL=.*/ADMIN_EMAIL=admin@example.com/' .env
+
+      - name: Build and start the stack
+        run: docker compose up -d --build
+
+      - name: Wait for the API to become healthy
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:3001/api/v1/health/live >/dev/null; then
+              echo "API is up after ~$((i*3))s"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "API did not become healthy in time" >&2
+          exit 1
+
+      - name: Show container status and logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail=150
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v

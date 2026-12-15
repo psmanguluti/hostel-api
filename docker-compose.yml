@@ -1,0 +1,105 @@
+# Development stack: API + MongoDB (single node replica set) + MinIO (S3 compatible pictures).
+# Production hardening (MongoDB auth + keyfile, TLS proxy, backups) is described in docs/DEPLOYMENT.md.
+services:
+  mongo:
+    image: mongo:7
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    ports: ["27017:27017"]
+    volumes: ["mongo-data:/data/db"]
+    healthcheck:
+      # Initialises the replica set on first start, then reports healthy
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}).ok }"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  minio:
+    image: pgsty/silo:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-minioadmin}
+    ports: ["9000:9000", "9001:9001"]
+    volumes: ["minio-data:/data"]
+
+  minio-setup:
+    image: pgsty/mc:latest
+    depends_on: [minio]
+    restart: "no"
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 ${S3_ACCESS_KEY_ID:-minioadmin} ${S3_SECRET_ACCESS_KEY:-minioadmin}; do sleep 2; done;
+      mc mb -p local/${S3_BUCKET:-hostel-media};
+      mc anonymous set download local/${S3_BUCKET:-hostel-media}/hostel;
+      mc anonymous set download local/${S3_BUCKET:-hostel-media}/room;
+      echo 'bucket ready (hostel/ and room/ pictures are public, everything else private)';
+      "
+
+  api:
+    build: .
+    depends_on:
+      mongo: { condition: service_healthy }
+      minio: { condition: service_started }
+    ports: ["3001:3001"]
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: 3001
+      API_PUBLIC_URL: ${API_PUBLIC_URL:-http://localhost:3001}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      MONGODB_URI: mongodb://mongo:27017/hostel?replicaSet=rs0
+      MIGRATIONS_AUTO_RUN: ${MIGRATIONS_AUTO_RUN:-true}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Set JWT_ACCESS_SECRET in .env (32+ characters)}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@hostel.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-ChangeMe123!}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
+      STORAGE_DRIVER: s3
+      S3_ENDPOINT: http://minio:9000
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+      S3_BUCKET: ${S3_BUCKET:-hostel-media}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-minioadmin}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin}
+      S3_FORCE_PATH_STYLE: "true"
+      S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-http://localhost:9000/hostel-media}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      TWO_FACTOR_ISSUER: ${TWO_FACTOR_ISSUER:-Hostel Management}
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-mock}
+      PAYMENT_RETURN_URL: ${PAYMENT_RETURN_URL:-http://localhost:3000/payments/complete}
+      KHUSA_BASE_URL: ${KHUSA_BASE_URL:-}
+      KHUSA_API_KEY: ${KHUSA_API_KEY:-}
+      KHUSA_WEBHOOK_SECRET: ${KHUSA_WEBHOOK_SECRET:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MAIL_FROM: ${MAIL_FROM:-Hostel <no-reply@hostel.local>}
+      SMS_GATEWAY_URL: ${SMS_GATEWAY_URL:-}
+      SMS_GATEWAY_KEY: ${SMS_GATEWAY_KEY:-}
+      SMS_SENDER: ${SMS_SENDER:-HOSTEL}
+      JOBS_ENABLED: ${JOBS_ENABLED:-true}
+    restart: unless-stopped
+
+  # Nightly encrypted MongoDB backups with 7 daily / 4 weekly / 6 monthly retention and a monthly restore test.
+  # Start it with:  docker compose --profile backup up -d   (set BACKUP_PASSPHRASE in .env first)
+  backup:
+    profiles: ["backup"]
+    build: ./docker/backup
+    depends_on:
+      mongo: { condition: service_healthy }
+    environment:
+      MONGODB_URI: mongodb://mongo:27017/hostel?replicaSet=rs0
+      # Required in practice: the backup container refuses to run without it (unless ALLOW_UNENCRYPTED_BACKUPS=true)
+      BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}
+      ALLOW_UNENCRYPTED_BACKUPS: ${ALLOW_UNENCRYPTED_BACKUPS:-false}
+      BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-1}
+      RCLONE_REMOTE: ${RCLONE_REMOTE:-}
+      HEARTBEAT_URL: ${HEARTBEAT_URL:-}
+    volumes:
+      - backups-data:/backups
+    restart: unless-stopped
+
+volumes:
+  mongo-data:
+  minio-data:
+  backups-data:
